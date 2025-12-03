@@ -1,0 +1,545 @@
+name: finflow
+
+networks:
+  finflow-net:
+    name: finflow-net
+
+volumes:
+  pgdata:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ../data/postgres
+  esdata:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ../data/elasticsearch
+  miniodata:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ../data/minio
+  zkdata:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ../data/zookeeper
+  kafkadata:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ../data/kafka
+  ollama-data:
+
+services:
+  # -------------------------------------------------
+  # kafka-init
+  # -------------------------------------------------
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.1
+    depends_on: [kafka]
+    command: >
+      bash -lc "
+      
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists
+        --topic topic_market --replication-factor 1 --partitions 1;
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists
+        --topic topic_news --replication-factor 1 --partitions 1;
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists
+        --topic topic_refdata_sp500 --replication-factor 1 --partitions 1;      
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists
+        --topic topic_news_preprocessed --replication-factor 1 --partitions 1;
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists
+        --topic topic_news_domain_classified --replication-factor 1 --partitions 1;
+      echo 'topics ensured';
+      "
+    restart: "no"
+
+
+
+  # -------------------------------------------------
+  # 🧠 Zookeeper
+  # -------------------------------------------------
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.1
+    container_name: finflow-zookeeper
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+    networks: [finflow-net]
+    volumes: [ "zkdata:/var/lib/zookeeper/data" ]
+
+  # -------------------------------------------------
+  # 📡 Kafka
+  # -------------------------------------------------
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: finflow-kafka
+    restart: unless-stopped
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    ports: ["9092:9092"]
+    networks: [finflow-net]
+    volumes: [ "kafkadata:/var/lib/kafka/data" ]
+
+  kafdrop:
+    image: obsidiandynamics/kafdrop
+    container_name: finflow-kafdrop
+    depends_on:
+      - kafka
+    ports:
+      - "19000:9000"
+    environment:
+      - KAFKA_BROKERCONNECT=kafka:9092
+      - JVM_OPTS=-Xms32M -Xmx64M
+    networks: [finflow-net]
+
+  # -------------------------------------------------
+  # 🗄️ PostgreSQL
+  # -------------------------------------------------
+  postgres:
+    image: postgres:16
+    container_name: finflow-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: finflow
+      POSTGRES_PASSWORD: finflow_pw
+      POSTGRES_DB: finflow
+    ports: ["5432:5432"]
+    networks: [finflow-net]
+    volumes: [ "pgdata:/var/lib/postgresql/data" ]
+
+  # -------------------------------------------------
+  # 🔍 Elasticsearch
+  # -------------------------------------------------
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.3
+    container_name: finflow-elasticsearch
+    restart: unless-stopped
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms2g -Xmx2g
+    ports: ["9200:9200"]
+    networks: [finflow-net]
+    volumes: [ "esdata:/usr/share/elasticsearch/data" ]
+
+  # -------------------------------------------------
+  # 📦 MinIO
+  # -------------------------------------------------
+  minio:
+    image: minio/minio:latest
+    container_name: finflow-minio
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: minio_pw
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    networks: [finflow-net]
+    volumes: [ "miniodata:/data" ]
+
+  # -------------------------------------------------
+  # 📰 News Producer
+  # -------------------------------------------------
+  news-producer:
+    build:
+      context: ../src
+      dockerfile: ../docker/Dockerfile
+    container_name: finflow-news-producer
+    depends_on:
+      - kafka
+    environment:
+      - KAFKA_BROKER=kafka:9092
+      - TOPIC_OUT=topic_news
+      - FETCH_INTERVAL_SEC=15  # 테스트할 땐 짧게, 운영엔 300초 추천
+    command: ["python", "news_producer.py"]
+    networks: [finflow-net]
+    restart: unless-stopped
+    # 👇 아래 볼륨 추가 필수!
+    volumes:
+      - ../src/data:/app/data
+
+  # -------------------------------------------------
+  # 💹 Market Producer (Yahoo Finance)
+  # -------------------------------------------------
+  market-producer:
+    build:
+      context: ../src
+      dockerfile: ../docker/Dockerfile
+    container_name: finflow-market-producer
+    depends_on:
+      - kafka
+    environment:
+      - KAFKA_BROKER=kafka:9092
+    command: ["python", "market_producer.py"]
+    networks: [finflow-net]
+    restart: unless-stopped
+
+  # -------------------------------------------------
+  # 🧭 S&P 500 Refdata Producer (Wikipedia → Kafka)
+  # -------------------------------------------------
+  refdata-sp500-producer:
+    build:
+      context: ../src
+      dockerfile: ../docker/Dockerfile
+    container_name: finflow-refdata-sp500
+    depends_on:
+      - kafka
+    environment:
+      - KAFKA_BROKER=kafka:9092
+      - TOPIC_OUT=topic_refdata_sp500
+      - RUN_INTERVAL_MIN=${RUN_INTERVAL_MIN:-30}
+      - SNAPSHOT_PATH=/app/data/sp500_snapshot.csv
+      - MINIO_ENDPOINT=minio:9000
+      - MINIO_ROOT_USER=minio
+      - MINIO_ROOT_PASSWORD=minio_pw
+      - REF_BUCKET=finflow-refdata
+      - REF_KEY=refdata/sp500/latest.csv   # ← 항상 이 키로 덮어씀(=업서트)
+
+    command: ["python", "refdata_sp500_producer.py"]
+    networks: [finflow-net]
+    restart: unless-stopped
+    volumes:
+      - ../src/data:/app/data          # 스냅샷 유지
+
+  # -------------------------------------------------
+  # 🪣 Kafka → MinIO Consumer
+  # -------------------------------------------------
+  kafka-to-s3:
+    build:
+      context: ../src
+      dockerfile: ../docker/Dockerfile
+    container_name: finflow-kafka-to-s3
+    depends_on:
+      - kafka
+      - minio
+    environment:
+      - KAFKA_BROKER=kafka:9092
+      - MINIO_ENDPOINT=minio:9000
+      - MINIO_ROOT_USER=minio
+      - MINIO_ROOT_PASSWORD=minio_pw
+    command: ["python", "kafka_to_s3.py"]
+    networks: [finflow-net]
+    restart: unless-stopped
+
+  # -------------------------------------------------
+  # 🧹 Preprocessor (Kafka → normalized → MinIO)
+  # -------------------------------------------------
+  preprocessor:
+    build:
+      context: ../src
+      dockerfile: ../docker/Dockerfile
+    container_name: finflow-preprocessor
+    depends_on:
+      - kafka
+      - minio
+    environment:
+      - KAFKA_BROKER=kafka:9092
+      - KAFKA_GROUP_ID=finflow-preprocessor
+      - KAFKA_TOPICS=topic_news,topic_market
+      - AUTO_OFFSET_RESET=latest   # 과거부터 다시면 earliest 로
+      - MINIO_ENDPOINT=minio:9000
+      - MINIO_ROOT_USER=minio
+      - MINIO_ROOT_PASSWORD=minio_pw
+      - PROCESSED_BUCKET=finflow-processed
+    command: ["python", "preprocessor.py"]
+    networks: [finflow-net]
+    restart: unless-stopped
+
+  # -------------------------------------------------
+  # 🧹 News Preprocessor (Kafka → preprocessed → Kafka)
+  # -------------------------------------------------
+  news-preprocessor:
+    build:
+      context: ../src
+      dockerfile: ../docker/Dockerfile
+    container_name: finflow-news-preprocessor
+    depends_on:
+      - kafka
+    environment:
+      - KAFKA_BROKER=kafka:9092
+      - KAFKA_IN_TOPIC=topic_news
+      - KAFKA_OUT_TOPIC=topic_news_preprocessed
+      - GROUP_ID=finflow-news-preprocessor
+      - LANG_ALLOW=en         # 허용 언어: 영어만 (필요 시 "en,ko")
+      - SEEN_CACHE_LIMIT=50000
+      - FETCH_INTERVAL_SEC=10     
+    command: ["python", "news_preprocessor.py"]
+    networks: [finflow-net]
+    restart: unless-stopped
+
+  # -------------------------------------------------
+  # 🧭 Domain Classifier (update in-place)
+  # -------------------------------------------------
+  domain-classifier:
+    build:
+      context: ../src
+      dockerfile: ../docker/Dockerfile
+    container_name: finflow-domain-classifier
+    depends_on:
+      - kafka
+    environment:
+      - KAFKA_BROKER=kafka:9092
+      - KAFKA_TOPIC_IN=topic_news_preprocessed
+      - KAFKA_TOPIC_OUT=topic_news_domain_classified
+      - GROUP_ID=finflow-domain-classifier
+    command: ["python", "domain_classifier.py"]
+    networks: [finflow-net]
+    restart: unless-stopped
+
+
+  # -------------------------------------------------
+  # historical-scheduler
+  # -------------------------------------------------
+  historical-scheduler:
+    build:
+      context: ../src
+      dockerfile: ../docker/Dockerfile
+    container_name: finflow-historical-scheduler
+    depends_on:
+      - elasticsearch
+      - minio
+    environment:                 
+      - ES_URL=http://elasticsearch:9200
+      - TF_LIST=1m,5m,15m,30m,1h,1d,1w,1mo,1y
+      - LOOKBACK_YEARS=10
+      - RECENT_WINDOW_DAYS=10
+      - RATE_LIMIT_PER_SEC=1.2
+      - RUN_MODE=daily
+      - FILL_MODE=missing_only
+      - ONLY_NEW_SYMBOLS=1
+      - PROCESS_ORDER=by_symbol
+      - RUN_IMMEDIATELY=true
+      - MINIO_ENDPOINT=http://minio:9000
+      - MINIO_ROOT_USER=minio
+      - MINIO_ROOT_PASSWORD=minio_pw
+      - MINIO_BUCKET=finflow-refdata
+      - MINIO_KEY=refdata/sp500/latest.csv
+    command: ["python", "-u", "/app/daily_runner.py"]
+    networks: [finflow-net]
+    restart: unless-stopped
+
+
+  # -------------------------------------------------
+  # candles-aggregator
+  # -------------------------------------------------
+  candles-aggregator:
+    build:
+      context: ../src
+      dockerfile: ../docker/Dockerfile
+    container_name: finflow-candles-aggregator
+    depends_on: [kafka, elasticsearch]
+    environment:
+      - KAFKA_BROKER=kafka:9092
+      - KAFKA_TOPIC=topic_market
+      - KAFKA_POLL_MS=1000
+      - AUTO_OFFSET_RESET=latest
+      - ES_URL=http://elasticsearch:9200
+      - ES_REQUEST_TIMEOUT=30
+      - INDEX_PREFIX_1M=candles-1m
+      - INDEX_PREFIX_TMPL=candles-{tf}
+      - HIGHER_TFS=5m,15m,30m,1h,1d,1w,1mo
+      - EXCHANGE_CALENDAR=XNYS
+      - EXCHANGE_TZ=America/New_York
+    command: ["python","-u","candles_aggregator.py"]
+    networks: [finflow-net]
+    restart: unless-stopped
+
+
+  # -------------------------------------------------
+  # candles-reconciler
+  # -------------------------------------------------
+  candles-reconciler:
+    build:
+      context: ../src
+      dockerfile: ../docker/Dockerfile
+    container_name: finflow-candles-reconciler
+    depends_on: [elasticsearch]
+    environment:
+      - ES_URL=http://elasticsearch:9200
+      - ES_REQUEST_TIMEOUT=30
+      - INDEX_PREFIX_1M=candles-1m
+      - INDEX_PREFIX_TMPL=candles-{tf}
+      - TF_LIST=1m,5m,15m,30m,1h,1d,1w,1mo
+      - RECONCILE_EVERY_SEC=60
+      - LOOKBACK_MIN=10080
+      - SYMBOL_DISCOVERY_DAYS=30
+    command: ["python","-u","candles_reconciler.py"]
+    networks: [finflow-net]
+    restart: unless-stopped
+
+  # -------------------------------------------------
+  # 🔭 Kibana (ES 데이터 확인 도구)
+  # -------------------------------------------------
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.15.3
+    container_name: finflow-kibana
+    depends_on:
+      - elasticsearch
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+    ports:
+      - "5601:5601"         # 브라우저에서 http://<서버IP>:5601 접속
+    networks: [finflow-net]
+    restart: unless-stopped
+
+  # -------------------------------------------------
+  # 🧠 News Sentiment (topic_news_domain_classified → topic_news_enriched)
+  # -------------------------------------------------
+  news-sentiment:
+    build:
+      context: ../src
+      dockerfile: ../docker/Dockerfile
+    container_name: finflow-news-sentiment
+    depends_on:
+      - kafka
+    environment:
+      - KAFKA_BROKER=kafka:9092               # ★ 여기 중요
+      - KAFKA_TOPIC_IN=topic_news_domain_classified
+      - KAFKA_TOPIC_OUT=topic_news_enriched
+      - GROUP_ID=finflow-news-sentiment
+    command: ["python", "news_sentiment_worker.py"]
+    networks: [finflow-net]                  # ★ kafka랑 같은 네트워크
+    restart: unless-stopped
+
+
+  # -------------------------------------------------
+  # 📊 News → Equity Score (topic_news_enriched → Postgres)
+  # -------------------------------------------------
+  news-equity-scorer:
+    build:
+      context: ../src
+      dockerfile: ../docker/Dockerfile
+    container_name: finflow-news-equity-scorer
+    depends_on:
+      - kafka
+      - postgres
+      - minio
+    environment:
+      - KAFKA_BROKER=kafka:9092
+      - KAFKA_TOPIC_IN=topic_news_llm_annotated
+      - GROUP_ID=finflow-news-equity-scorer
+      - PG_HOST=postgres
+      - PG_DB=finflow          # 실제 DB 이름
+      - PG_USER=finflow        # 실제 유저
+      - PG_PASSWORD=finflow_pw # 실제 패스워드
+      - MINIO_ENDPOINT=minio:9000
+      - MINIO_ROOT_USER=minio
+      - MINIO_ROOT_PASSWORD=minio_pw
+      - REF_BUCKET=finflow-refdata
+      - REF_KEY=refdata/sp500/latest.csv
+    command: ["python", "news_equity_scorer.py"]
+    networks: [finflow-net]
+    restart: unless-stopped
+
+  # -------------------------------------------------
+  # 📊 ollama
+  # -------------------------------------------------
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    networks: [finflow-net]
+    volumes:
+      - ollama-data:/root/.ollama
+
+  # -------------------------------------------------
+  # 📊 news-llm-annotator
+  # -------------------------------------------------
+  news-llm-annotator:
+    build:
+      context: ../src
+      dockerfile: ../docker/Dockerfile
+    container_name: finflow-news-llm-annotator
+    depends_on:
+      - kafka
+      - ollama
+      - minio
+    environment:
+      - KAFKA_BROKER=kafka:9092
+      - KAFKA_TOPIC_IN=topic_news_enriched
+      - KAFKA_TOPIC_OUT=topic_news_llm_annotated
+      - GROUP_ID=finflow-news-llm-annotator
+      - OLLAMA_HOST=http://ollama:11434
+      - LLM_MODEL=llama3.1          # 또는 mistral 등
+      - MINIO_ENDPOINT=minio:9000
+      - MINIO_ROOT_USER=minio
+      - MINIO_ROOT_PASSWORD=minio_pw
+      - REF_BUCKET=finflow-refdata
+      - REF_KEY=refdata/sp500/latest.csv
+    command: ["python", "news_llm_annotator.py"]
+    networks: [finflow-net]
+    restart: unless-stopped
+
+
+  # -------------------------------------------------
+  # 📊 Trading Dashboard Backend (FastAPI)
+  # -------------------------------------------------
+  dashboard-backend:
+    build:
+      # ⬇️ 이 compose 파일 기준 경로
+      context: ../src/dashboard/backend
+      dockerfile: Dockerfile
+    container_name: finflow-dashboard-backend
+    depends_on:
+      - postgres        # ← 서비스 이름 기준 (container_name 아님)
+      - elasticsearch
+    environment:
+      # app.py 에서 ES_HOST / ES_URL, PG_DSN 을 읽어 사용
+      - ES_HOST=http://elasticsearch:9200
+      - PG_DSN=dbname=finflow user=finflow password=finflow_pw host=postgres port=5432
+    networks:
+      - finflow-net
+    ports:
+      - "8000:8000"     # 브라우저에서 서버IP:8000 으로 FastAPI 접근
+    restart: unless-stopped
+
+  # -------------------------------------------------
+  # 💻 Trading Dashboard Frontend (React / Vite)
+  # -------------------------------------------------
+  dashboard-frontend:
+    build:
+      context: ../src/dashboard/trading-dashboard
+      dockerfile: Dockerfile.dev
+    container_name: finflow-dashboard-frontend
+    depends_on:
+      - dashboard-backend
+    networks:
+      - finflow-net
+    ports:
+      - "8501:5173"     # 브라우저에서 서버IP:8501 로 React 접속
+    restart: unless-stopped
+
+  # -------------------------------------------------
+  # 📈 Strategy Engine (RSI + Bollinger → Signal 필드 실시간 업데이트)
+  # -------------------------------------------------
+  strategy-engine:
+    build:
+      context: ../src
+      dockerfile: ../docker/Dockerfile
+    container_name: finflow-strategy-engine
+    depends_on:
+      - elasticsearch
+    environment:
+      # strategy_engine.py 에서 ES_HOST 환경변수 읽어서 사용
+      - ES_HOST=http://elasticsearch:9200
+    command: ["python", "-u", "strategy_engine.py", "--index", "candles-5m-0001", "--lookback", "now-1d", "--interval-sec", "60"]
+    networks:
+      - finflow-net
+    restart: unless-stopped
